@@ -25,7 +25,6 @@ services:
       - --port=3000
       - --debug=false
       - --os=NS-Zap
-      - --account-validation=false
       - --webhook="https://webhook.site/81ff43c2-547b-4c8b-8ad1-f9d503621faa"
 
 volumes:

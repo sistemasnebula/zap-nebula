@@ -45,7 +45,7 @@ func TestSendFileJSONBodyWithFileURLDoesNotPanic(t *testing.T) {
 	stub := &sendFileStubUsecase{}
 	app := newSendFileTestApp(stub)
 
-	body := `{"phone":"628123456789@s.whatsapp.net","file_url":"https://example.com/doc.pdf"}`
+	body := `{"phone":"628123456789@s.whatsapp.net","file_url":"https://example.com/doc.pdf","mime_type":"text/plain"}`
 	req := httptest.NewRequest(http.MethodPost, "/send/file", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 
@@ -66,6 +66,9 @@ func TestSendFileJSONBodyWithFileURLDoesNotPanic(t *testing.T) {
 	if stub.receivedRequest.File != nil {
 		t.Fatalf("File = %+v, want nil since no multipart file part was sent", stub.receivedRequest.File)
 	}
+	if stub.receivedRequest.MIMEType != "" {
+		t.Fatalf("unexpected MIME override for REST URL: %q", stub.receivedRequest.MIMEType)
+	}
 }
 
 // TestSendFileMultipartStillPopulatesFile ensures the original multipart
@@ -78,6 +81,12 @@ func TestSendFileMultipartStillPopulatesFile(t *testing.T) {
 	writer := multipart.NewWriter(&buf)
 	if err := writer.WriteField("phone", "628123456789@s.whatsapp.net"); err != nil {
 		t.Fatalf("WriteField: %v", err)
+	}
+	if err := writer.WriteField("scheduled_at", "2026-09-22T03:00:00Z"); err != nil {
+		t.Fatalf("WriteField scheduled_at: %v", err)
+	}
+	if err := writer.WriteField("timezone", "UTC"); err != nil {
+		t.Fatalf("WriteField timezone: %v", err)
 	}
 	part, err := writer.CreateFormFile("file", "doc.pdf")
 	if err != nil {
@@ -109,5 +118,8 @@ func TestSendFileMultipartStillPopulatesFile(t *testing.T) {
 	}
 	if stub.receivedRequest.File.Filename != "doc.pdf" {
 		t.Fatalf("File.Filename = %q, want doc.pdf", stub.receivedRequest.File.Filename)
+	}
+	if stub.receivedRequest.ScheduledAt != "2026-09-22T03:00:00Z" {
+		t.Fatalf("ScheduledAt = %q, want scheduled timestamp", stub.receivedRequest.ScheduledAt)
 	}
 }

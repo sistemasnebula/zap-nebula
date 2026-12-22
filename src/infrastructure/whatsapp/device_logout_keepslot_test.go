@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,9 +11,11 @@ import (
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // keepSlotStubStorage is a minimal IChatStorageRepository that records the device
@@ -23,9 +26,16 @@ type keepSlotStubStorage struct {
 	domainChatStorage.IChatStorageRepository
 	saveErr        error
 	deleteDataErr  error
+	listRecordsErr error
 	savedRecords   []*domainChatStorage.DeviceRecord
+	deviceRecords  []*domainChatStorage.DeviceRecord
 	deletedData    []string
 	deletedRecords []string
+}
+
+// GetDeviceWebhookConfig reports no per-device webhook, so device events use the global one.
+func (s *keepSlotStubStorage) GetDeviceWebhookConfig(context.Context, string) (*domainChatStorage.DeviceWebhookConfig, error) {
+	return nil, nil
 }
 
 func (s *keepSlotStubStorage) SaveDeviceRecord(rec *domainChatStorage.DeviceRecord) error {
@@ -34,20 +44,100 @@ func (s *keepSlotStubStorage) SaveDeviceRecord(rec *domainChatStorage.DeviceReco
 	return s.saveErr
 }
 
-func (s *keepSlotStubStorage) DeleteDeviceData(deviceID string) error {
-	s.deletedData = append(s.deletedData, deviceID)
-	return s.deleteDataErr
+func (s *keepSlotStubStorage) UpdateDeviceSession(rec *domainChatStorage.DeviceRecord) (bool, error) {
+	err := s.SaveDeviceRecord(rec)
+	return err == nil, err
 }
 
-func (s *keepSlotStubStorage) DeleteDeviceRecord(deviceID string) error {
+func (s *keepSlotStubStorage) PurgeDeviceData(deviceID string, partitions ...string) error {
+	if s.listRecordsErr != nil {
+		return s.listRecordsErr
+	}
+	if s.deleteDataErr != nil {
+		return s.deleteDataErr
+	}
+	s.deletedData = append(s.deletedData, partitions...)
 	s.deletedRecords = append(s.deletedRecords, deviceID)
 	return nil
 }
 
-// The purge path drops the device's Chatwoot config with it; these slots have
-// none, so the lookup returns empty and the delete methods are never reached.
-func (s *keepSlotStubStorage) GetChatwootDeviceConfig(string) (*domainChatStorage.ChatwootDeviceConfig, error) {
+func (s *keepSlotStubStorage) ListDeviceRecords() ([]*domainChatStorage.DeviceRecord, error) {
+	return s.deviceRecords, s.listRecordsErr
+}
+
+type delayedLogoutRegistry struct {
+	domainChatStorage.IChatStorageRepository
+	entered, resume chan struct{}
+}
+
+func (r *delayedLogoutRegistry) UpdateDeviceSession(record *domainChatStorage.DeviceRecord) (bool, error) {
+	close(r.entered)
+	<-r.resume
+	return r.IChatStorageRepository.UpdateDeviceSession(record)
+}
+
+func TestLateLogoutCannotRestoreOrClearPurgedSlot(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		repo := &delayedLogoutRegistry{eventTestStore(t), make(chan struct{}), make(chan struct{})}
+		container := newTestSQLStore(t)
+		manager := NewDeviceManager(container, nil, repo)
+		const alias = "sales"
+		jid := types.NewADJID("12025550101", 0, 8)
+		old := NewDeviceInstance(alias, whatsmeow.NewClient(newTestStoreDevice(container, jid, ""), nil), repo)
+		require.NoError(t, manager.AddDevice(old))
+		done := make(chan struct{})
+		go func() { defer close(done); old.TriggerLoggedOut() }()
+		select {
+		case <-repo.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("logout did not reach registry update")
+		}
+		_, err := manager.EnsureClient(t.Context(), alias)
+		require.ErrorIs(t, err, errLogoutPending)
+		require.NoError(t, manager.PurgeDevice(t.Context(), alias))
+		if recreate {
+			require.NoError(t, repo.SaveDeviceRecord(&domainChatStorage.DeviceRecord{
+				DeviceID: alias, JID: "12025550107@s.whatsapp.net", CreatedAt: old.CreatedAt().Add(time.Second),
+			}))
+		}
+		close(repo.resume)
+		<-done
+		rows, err := repo.ListDeviceRecords()
+		require.NoError(t, err)
+		if recreate {
+			require.Len(t, rows, 1)
+			require.Equal(t, "12025550107@s.whatsapp.net", rows[0].JID)
+		} else {
+			require.Empty(t, rows)
+		}
+	}
+}
+
+type reconnectDuringLogout struct {
+	domainChatStorage.IChatStorageRepository
+	reconnect func()
+}
+
+func (r reconnectDuringLogout) GetDeviceWebhookConfig(context.Context, string) (*domainChatStorage.DeviceWebhookConfig, error) {
+	r.reconnect()
 	return nil, nil
+}
+
+func TestLateLogoutCannotResetNewClientDuringWebhookLookup(t *testing.T) {
+	eventTestBroadcast(t)
+	container := newTestSQLStore(t)
+	first := whatsmeow.NewClient(newTestStoreDevice(container, types.NewADJID("12025550101", 0, 1), ""), nil)
+	next := whatsmeow.NewClient(newTestStoreDevice(container, types.NewADJID("12025550102", 0, 2), ""), nil)
+	manager := NewDeviceManager(container, nil, nil)
+	slot := NewDeviceInstance("sales", first, nil)
+	require.NoError(t, manager.AddDevice(slot))
+	slot.SetChatStorage(reconnectDuringLogout{reconnect: func() {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		manager.attachClientLocked(slot, next)
+	}})
+	manager.eventHandler(first)(&events.LoggedOut{})
+	require.Same(t, next, slot.GetClient())
 }
 
 // assertStoreLacksJID fails if any device row in the container still matches the given
@@ -166,7 +256,7 @@ func TestResetDeviceKeepSlot_PropagatesSaveError(t *testing.T) {
 	const slotID = "slot-persist-err"
 	manager.devices[slotID] = &DeviceInstance{id: slotID, jid: "6281999999993@s.whatsapp.net", createdAt: time.Now()}
 
-	if err := manager.resetDeviceKeepSlot(slotID); err == nil || !strings.Contains(err.Error(), "disk full") {
+	if err := manager.resetDeviceKeepSlot(manager.devices[slotID], nil); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("expected resetDeviceKeepSlot to propagate save error, got %v", err)
 	}
 
@@ -185,8 +275,143 @@ func TestPurgeDevice_SurfacesLocalCleanupFailure(t *testing.T) {
 	const slotID = "slot-cleanup-err"
 	manager.devices[slotID] = &DeviceInstance{id: slotID, createdAt: time.Now()}
 
-	if err := manager.PurgeDevice(ctx, slotID); err == nil || !strings.Contains(err.Error(), "chatstorage down") {
+	err := manager.PurgeDevice(ctx, slotID)
+	if err == nil || !strings.Contains(err.Error(), "chatstorage down") {
 		t.Fatalf("expected PurgeDevice to surface the local cleanup failure, got %v", err)
+	}
+	if _, ok := manager.GetDevice(slotID); !ok {
+		t.Fatal("expected slot to remain registered after failed purge so DELETE can be retried")
+	}
+}
+
+func TestPurgeDevice_RetryAfterTransientCleanupFailure(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{deleteDataErr: errors.New("chatstorage down")}
+	primary := newTestSQLStore(t)
+	manager := NewDeviceManager(primary, nil, storage)
+
+	const slotID = "slot-retry-cleanup"
+	ad := types.NewADJID("628111111111", types.WhatsAppDomain, 23)
+	device := newTestStoreDevice(primary, ad, "Sales")
+	if err := device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	slot := NewDeviceInstance(slotID, whatsmeow.NewClient(device, nil), nil)
+	manager.devices[slotID] = slot
+
+	if err := manager.PurgeDevice(ctx, slotID); err == nil {
+		t.Fatal("expected first purge to fail")
+	}
+	if slot.GetClient() != nil || slot.ADJID() != ad.String() {
+		t.Fatal("expected the slot to retain its account identity only")
+	}
+	storage.deleteDataErr = nil
+	if err := manager.PurgeDevice(ctx, slotID); err != nil {
+		t.Fatalf("expected second purge to succeed, got %v", err)
+	}
+	if !slices.Contains(storage.deletedData, ad.ToNonAD().String()) {
+		t.Fatal("retry forgot the account partition")
+	}
+	if _, ok := manager.GetDevice(slotID); ok {
+		t.Fatal("expected slot removed after successful retry")
+	}
+}
+
+func TestPurgeDevice_ExactSlotIDDoesNotTrimToSibling(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const salesID = "sales"
+	const spacedID = " sales "
+	manager.devices[salesID] = &DeviceInstance{id: salesID, createdAt: time.Now()}
+	manager.devices[spacedID] = &DeviceInstance{id: spacedID, createdAt: time.Now()}
+
+	if err := manager.PurgeDevice(ctx, spacedID); err != nil {
+		t.Fatalf("PurgeDevice returned error: %v", err)
+	}
+	if _, ok := manager.GetDevice(salesID); !ok {
+		t.Fatal("expected sibling slot sales to remain when purging exact id \" sales \"")
+	}
+	if _, ok := manager.GetDevice(spacedID); ok {
+		t.Fatal("expected spaced slot to be removed")
+	}
+}
+
+func TestPurgeDevice_DoesNotDeleteSharedJIDPartitionWhenSiblingSlotExists(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const slotA = "companion-a"
+	const slotB = "companion-b"
+	sharedJID := "6281777000021@s.whatsapp.net"
+	manager.devices[slotA] = &DeviceInstance{id: slotA, jid: sharedJID, createdAt: time.Now()}
+	manager.devices[slotB] = &DeviceInstance{id: slotB, jid: sharedJID, createdAt: time.Now()}
+	storage.deviceRecords = []*domainChatStorage.DeviceRecord{
+		{DeviceID: slotA, JID: sharedJID},
+		{DeviceID: slotB, JID: sharedJID},
+	}
+
+	if err := manager.PurgeDevice(ctx, slotA); err != nil {
+		t.Fatalf("PurgeDevice returned error: %v", err)
+	}
+	for _, key := range storage.deletedData {
+		if key == sharedJID {
+			t.Fatalf("expected shared JID partition %q not to be deleted while sibling slot remains, got deletes %v", sharedJID, storage.deletedData)
+		}
+	}
+	if _, ok := manager.GetDevice(slotB); !ok {
+		t.Fatal("expected sibling slot to remain in registry")
+	}
+}
+
+func TestPurgeDevice_RequiresExistingSlot(t *testing.T) {
+	manager := NewDeviceManager(nil, nil, nil)
+	if err := manager.PurgeDevice(context.Background(), "missing-slot"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected PurgeDevice to fail for missing slot, got %v", err)
+	}
+}
+
+func TestPurgeDevice_ResolvesByJID(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const slotID = "slot-resolve-jid"
+	nonAD := "6281999999999@s.whatsapp.net"
+	manager.devices[slotID] = &DeviceInstance{id: slotID, jid: nonAD, createdAt: time.Now()}
+
+	if err := manager.PurgeDevice(ctx, nonAD); err != nil {
+		t.Fatalf("PurgeDevice returned error: %v", err)
+	}
+	if _, ok := manager.GetDevice(slotID); ok {
+		t.Fatal("expected slot to be removed when purging by JID")
+	}
+	if len(storage.deletedRecords) == 0 || storage.deletedRecords[0] != slotID {
+		t.Fatalf("expected device record deletion for %s, got %v", slotID, storage.deletedRecords)
+	}
+}
+
+func TestPurgeDevice_RemovesSlotEvenWhenLogoutWouldKeepIt(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const slotID = "slot-purge-over-keep"
+	inst := &DeviceInstance{id: slotID, jid: "6281888888888@s.whatsapp.net", createdAt: time.Now()}
+	inst.SetOnLoggedOut(func(deviceID string) {
+		if err := manager.keepSlotLogout(ctx, deviceID); err != nil {
+			t.Errorf("keepSlotLogout during purge: %v", err)
+		}
+	})
+	manager.devices[slotID] = inst
+
+	if err := manager.PurgeDevice(ctx, slotID); err != nil {
+		t.Fatalf("PurgeDevice returned error: %v", err)
+	}
+	if _, ok := manager.GetDevice(slotID); ok {
+		t.Fatal("expected slot to be removed even when a keep-slot callback is wired")
 	}
 }
 
@@ -359,4 +584,116 @@ func TestRemoteLogoutCallback_KeepsSlot(t *testing.T) {
 	}
 	assertStoreLacksJID(t, ctx, primaryStore, nonAD)
 	assertStoreLacksJID(t, ctx, keysStore, nonAD)
+}
+
+// A slot id is stored exactly as supplied, padding included. The shared-JID guard must
+// therefore compare it verbatim: trimming it would stop " sales " from matching its own
+// record, the slot would read as another claim on its own number, and its chat partition
+// would survive a purge that reported success.
+func TestPurgeDevice_PaddedSlotIDStillDeletesItsOwnJIDPartition(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const slotID = " sales "
+	nonAD := "6281700000001@s.whatsapp.net"
+	manager.devices[slotID] = &DeviceInstance{id: slotID, jid: nonAD, createdAt: time.Now()}
+	storage.deviceRecords = []*domainChatStorage.DeviceRecord{{DeviceID: slotID, JID: nonAD}}
+
+	if err := manager.PurgeDevice(ctx, slotID); err != nil {
+		t.Fatalf("PurgeDevice returned error: %v", err)
+	}
+	if !slices.Contains(storage.deletedData, nonAD) {
+		t.Fatalf("expected JID partition %q to be deleted for sole slot %q, got deletes %v", nonAD, slotID, storage.deletedData)
+	}
+}
+
+// A failed lookup is not evidence that another slot claims the number. Skipping the
+// partition is the safe response, but it must surface as an error so the slot stays
+// registered and DELETE can be retried rather than reporting a success that lost data.
+func TestPurgeDevice_SurfacesSharedJIDLookupFailureAndKeepsSlot(t *testing.T) {
+	ctx := context.Background()
+	storage := &keepSlotStubStorage{listRecordsErr: errors.New("database is locked")}
+	manager := NewDeviceManager(nil, nil, storage)
+
+	const slotID = "solo"
+	nonAD := "6281700000002@s.whatsapp.net"
+	manager.devices[slotID] = &DeviceInstance{id: slotID, jid: nonAD, createdAt: time.Now()}
+
+	err := manager.PurgeDevice(ctx, slotID)
+	if err == nil {
+		t.Fatal("expected PurgeDevice to surface the shared-JID lookup failure, got nil")
+	}
+	if slices.Contains(storage.deletedData, nonAD) {
+		t.Fatalf("expected JID partition %q to be skipped when the claim check failed, got deletes %v", nonAD, storage.deletedData)
+	}
+	if _, ok := manager.GetDevice(slotID); !ok {
+		t.Fatal("expected slot to remain registered so the purge can be retried")
+	}
+}
+
+func TestPurgeDevice_KeepsLocalDataWhenSessionStoreFails(t *testing.T) {
+	keys := newTestSQLStore(t)
+	if err := keys.Close(); err != nil {
+		t.Fatal(err)
+	}
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, keys, storage)
+	manager.devices["sales"] = &DeviceInstance{id: "sales", jid: "628111@s.whatsapp.net"}
+	if err := manager.PurgeDevice(t.Context(), "sales"); err == nil {
+		t.Fatal("expected session cleanup failure")
+	}
+	if _, ok := manager.GetDevice("sales"); !ok || len(storage.deletedData) != 0 || len(storage.deletedRecords) != 0 {
+		t.Fatal("failed session cleanup must retain local data for retry")
+	}
+}
+
+func TestPurgeDevice_RejectsAmbiguousAliasAndPreservesSharedSlotID(t *testing.T) {
+	storage := &keepSlotStubStorage{}
+	primary := newTestSQLStore(t)
+	manager := NewDeviceManager(primary, nil, storage)
+	const account = "628111@s.whatsapp.net"
+	ad := types.NewADJID("628111", types.WhatsAppDomain, 23)
+	if err := newTestStoreDevice(primary, ad, "Sales").Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"sales", "support"} {
+		manager.devices[id] = &DeviceInstance{id: id, jid: account}
+	}
+	manager.devices["sales"].adJID = ad.String()
+	if err := manager.PurgeDevice(t.Context(), account); err == nil || len(manager.ListDevices()) != 2 {
+		t.Fatal("an ambiguous alias must not target either slot")
+	}
+	manager.devices[account] = &DeviceInstance{id: account, jid: account}
+	if err := manager.PurgeDevice(t.Context(), account); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(storage.deletedData, account) {
+		t.Fatal("a slot id equal to a shared account must not delete its chat history")
+	}
+	if dev, err := primary.GetDevice(t.Context(), ad); err != nil || dev == nil {
+		t.Fatalf("a legacy slot deleted a sibling session: %v", err)
+	}
+}
+
+func TestPurgeDevice_ConcurrentSiblingPurgesDeleteAccountOnce(t *testing.T) {
+	storage := &keepSlotStubStorage{}
+	manager := NewDeviceManager(nil, nil, storage)
+	const account = "628111@s.whatsapp.net"
+	for _, id := range []string{"sales", "support"} {
+		manager.devices[id] = &DeviceInstance{id: id, jid: account}
+	}
+	results := make(chan error, 2)
+	for _, id := range []string{"sales", "support"} {
+		go func() { results <- manager.PurgeDevice(t.Context(), id) }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	slices.Sort(storage.deletedData)
+	if !slices.Equal(storage.deletedData, []string{account, "sales", "support"}) {
+		t.Fatalf("deleted unexpected partitions %v", storage.deletedData)
+	}
 }

@@ -407,6 +407,14 @@ func TestValidateSetGroupPhoto(t *testing.T) {
 			}},
 			err: pkgError.ValidationError("group_id: cannot be blank."),
 		},
+		{
+			name: "should error with invalid photo url",
+			args: args{request: domainGroup.SetGroupPhotoRequest{
+				GroupID:  "123456789@g.us",
+				PhotoURL: "not a url",
+			}},
+			err: pkgError.ValidationError("PhotoURL: must be a valid URL."),
+		},
 	}
 
 	for _, tt := range tests {
@@ -705,4 +713,32 @@ func TestValidateGroupInfo(t *testing.T) {
 			assert.Equal(t, tt.err, err)
 		})
 	}
+}
+
+func TestGroupMembershipSettings(t *testing.T) {
+	ctx := t.Context()
+	const group = "120363025246125486@g.us"
+	for _, mode := range []string{"admin_add", "all_member_add"} {
+		assert.NoError(t, ValidateSetGroupMemberAddMode(ctx, domainGroup.SetGroupMemberAddModeRequest{GroupID: group, MemberAddMode: mode}))
+	}
+	assert.Error(t, ValidateSetGroupMemberAddMode(ctx, domainGroup.SetGroupMemberAddModeRequest{GroupID: group, MemberAddMode: "admin"}))
+	assert.Error(t, ValidateSetGroupJoinApproval(ctx, domainGroup.SetGroupJoinApprovalRequest{GroupID: group}))
+	assert.Error(t, ValidateSetGroupJoinApproval(ctx, domainGroup.SetGroupJoinApprovalRequest{GroupID: "123@s.whatsapp.net", JoinApproval: new(true)}))
+	assert.NoError(t, ValidateSetGroupJoinApproval(ctx, domainGroup.SetGroupJoinApprovalRequest{GroupID: group, JoinApproval: new(false)}))
+}
+
+func TestValidateParticipantInvites(t *testing.T) {
+	ctx := t.Context()
+	add := domainGroup.ParticipantRequest{GroupID: "123@g.us", Participants: []string{"628"}, Action: whatsmeow.ParticipantChangeAdd, SendInvite: true}
+	assert.NoError(t, ValidateParticipant(ctx, add))
+	add.InviteCaption = "Join us"
+	assert.NoError(t, ValidateParticipant(ctx, add))
+
+	remove := add
+	remove.Action = whatsmeow.ParticipantChangeRemove
+	assert.Equal(t, pkgError.ValidationError("send_invite: is only supported when adding participants."), ValidateParticipant(ctx, remove))
+
+	captionOnly := add
+	captionOnly.SendInvite = false
+	assert.Equal(t, pkgError.ValidationError("invite_caption: requires send_invite."), ValidateParticipant(ctx, captionOnly))
 }

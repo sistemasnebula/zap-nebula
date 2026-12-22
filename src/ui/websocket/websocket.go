@@ -1,64 +1,203 @@
 package websocket
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	"github.com/gofiber/contrib/v3/websocket"
 	"github.com/gofiber/fiber/v3"
 )
 
-type client struct{}
-
-type BroadcastMessage struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Result  any    `json:"result"`
+// wsConn is the subset of a websocket connection the hub writes to. Tests
+// substitute a fake so a stalled client can be observed without a network.
+type wsConn interface {
+	WriteMessage(messageType int, data []byte) error
+	SetWriteDeadline(t time.Time) error
+	Close() error
 }
 
-var (
-	Clients    = make(map[*websocket.Conn]client)
-	Register   = make(chan *websocket.Conn)
-	Broadcast  = make(chan BroadcastMessage)
-	Unregister = make(chan *websocket.Conn)
-)
-
-func handleRegister(conn *websocket.Conn) {
-	Clients[conn] = client{}
-	logrus.Println("connection registered")
+type subscriber struct {
+	deviceID string
+	events   []string // webhook event names requested with ?events=, "*" for all
+	conn     wsConn
+	send     chan []byte
+	mu       sync.Mutex
+	closed   bool
+	once     sync.Once
+	done     chan struct{} // closed when writeLoop returns
 }
 
-func handleUnregister(conn *websocket.Conn) {
-	delete(Clients, conn)
-	logrus.Println("connection unregistered")
-}
+// clientQueueSize bounds how many messages may wait for one client. A full
+// queue disconnects that client instead of stalling the hub.
+var clientQueueSize = 16
 
-func broadcastMessage(message BroadcastMessage) {
-	marshalMessage, err := json.Marshal(message)
-	if err != nil {
-		logrus.Println("marshal error:", err)
-		return
+// eventQueueSize replaces it for sockets subscribed to webhook events, which
+// arrive far more often than device codes.
+const eventQueueSize = 256
+
+// writeTimeout is the deadline for a single client write. A client that
+// stops reading is disconnected when the deadline passes.
+var writeTimeout = 10 * time.Second
+
+func newSubscriber(conn wsConn, events []string) *subscriber {
+	size := clientQueueSize
+	if len(events) > 0 {
+		size = eventQueueSize
 	}
+	if size < 1 {
+		size = 1
+	}
+	return &subscriber{conn: conn, events: events, send: make(chan []byte, size), done: make(chan struct{})}
+}
 
-	for conn := range Clients {
-		if err := conn.WriteMessage(websocket.TextMessage, marshalMessage); err != nil {
+// trySend enqueues payload without blocking. A full or closed queue reports
+// failure so the caller can drop the slow client.
+func (s *subscriber) trySend(payload []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	select {
+	case s.send <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *subscriber) failSlow() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.send)
+	}
+	s.mu.Unlock()
+	s.closeConn()
+}
+
+func (s *subscriber) closeConn() {
+	s.once.Do(func() {
+		_ = s.conn.Close()
+	})
+}
+
+func (s *subscriber) writeLoop() {
+	defer close(s.done)
+	defer func() {
+		s.failSlow()
+		Unregister <- s
+	}()
+	for payload := range s.send {
+		timeout := writeTimeout
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		if err := s.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			logrus.Println("write deadline error:", err)
+			return
+		}
+		if err := s.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
 			logrus.Println("write error:", err)
-			closeConnection(conn)
+			return
 		}
 	}
 }
 
-func closeConnection(conn *websocket.Conn) {
-	if err := conn.WriteMessage(websocket.CloseMessage, []byte{}); err != nil {
-		logrus.Println("write close message error:", err)
+type BroadcastMessage struct {
+	DeviceID string `json:"-"` // server-side routing only
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Result   any    `json:"result"`
+}
+
+var (
+	clients    = make(map[*subscriber]struct{})
+	clientsMu  sync.Mutex
+	Register   = make(chan *subscriber)
+	Broadcast  = make(chan BroadcastMessage)
+	Unregister = make(chan *subscriber)
+)
+
+// Publish delivers message to the hub or returns false when ctx ends first.
+// A full per-client queue cannot block this send: the hub drops that client
+// and keeps broadcasting to the others.
+func Publish(ctx context.Context, message BroadcastMessage) bool {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := conn.Close(); err != nil {
-		logrus.Println("close connection error:", err)
+	select {
+	case Broadcast <- message:
+		return true
+	case <-ctx.Done():
+		return false
 	}
-	delete(Clients, conn)
+}
+
+func handleRegister(sub *subscriber) {
+	clientsMu.Lock()
+	clients[sub] = struct{}{}
+	clientsMu.Unlock()
+	go sub.writeLoop()
+	logrus.Println("connection registered")
+}
+
+func handleUnregister(sub *subscriber) {
+	clientsMu.Lock()
+	delete(clients, sub)
+	clientsMu.Unlock()
+	logrus.Println("connection unregistered")
+}
+
+// PublishEvent serializes the shared webhook body before returning. Only
+// queue writes happen here. Each socket handles its own network writes.
+func PublishEvent(deviceID, event string, body map[string]any) {
+	if event == "" {
+		return
+	}
+	broadcastMessage(BroadcastMessage{DeviceID: deviceID, Code: "WEBHOOK_EVENT", Message: event, Result: body}, event)
+}
+
+func broadcastMessage(message BroadcastMessage, event string) {
+	// An absent device selection is never a wildcard, even for legacy clients.
+	if message.DeviceID == "" {
+		return
+	}
+	clientsMu.Lock()
+	var subs []*subscriber
+	for sub := range clients {
+		if sub.deviceID == message.DeviceID && (event == "" || slices.Contains(sub.events, event) || slices.Contains(sub.events, "*")) {
+			subs = append(subs, sub)
+		}
+	}
+	clientsMu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+
+	marshalMessage, err := json.Marshal(message)
+	if err != nil {
+		logrus.Warnf("Failed to marshal websocket frame %s for device %s", message.Code, message.DeviceID)
+		return
+	}
+
+	for _, sub := range subs {
+		if sub.trySend(marshalMessage) {
+			continue
+		}
+		logrus.Println("disconnecting slow websocket client")
+		go sub.failSlow()
+	}
 }
 
 func RunHub() {
@@ -71,13 +210,32 @@ func RunHub() {
 			handleUnregister(conn)
 
 		case message := <-Broadcast:
-			logrus.Println("message received:", message)
-			broadcastMessage(message)
+			broadcastMessage(message, "")
 		}
 	}
 }
 
-func RegisterRoutes(app fiber.Router, service domainApp.IAppUsecase) {
+type deviceReader interface {
+	GetDevice(context.Context, string) (*device.Device, error)
+}
+
+// FETCH_DEVICES replies to the requester only. GET /devices has the full inventory.
+func (s *subscriber) replyDevices(service deviceReader) bool {
+	devices := []domainApp.DevicesResponse{}
+	if s.deviceID != "" {
+		slot, err := service.GetDevice(context.Background(), s.deviceID)
+		if err != nil || slot == nil || slot.ID != s.deviceID {
+			return false
+		}
+		devices = append(devices, domainApp.DevicesResponse{
+			Name: cmp.Or(slot.DisplayName, slot.PhoneNumber), Device: slot.ID, JID: slot.JID,
+		})
+	}
+	reply, err := json.Marshal(BroadcastMessage{Code: "LIST_DEVICES", Message: "Device found", Result: devices})
+	return err == nil && s.trySend(reply)
+}
+
+func RegisterRoutes(app fiber.Router, service deviceReader) {
 	app.Use("/ws", func(c fiber.Ctx) error {
 		if websocket.IsWebSocketUpgrade(c) {
 			return c.Next()
@@ -85,41 +243,78 @@ func RegisterRoutes(app fiber.Router, service domainApp.IAppUsecase) {
 		return c.SendStatus(fiber.StatusUpgradeRequired)
 	})
 
-	app.Get("/ws", websocket.New(func(conn *websocket.Conn) {
-		defer func() {
-			Unregister <- conn
-			_ = conn.Close()
-		}()
-
-		Register <- conn
-
-		for {
-			messageType, message, err := conn.ReadMessage()
-			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					logrus.Println("read error:", err)
+	app.Get("/ws", func(c fiber.Ctx) error {
+		// A header or JID alias may have resolved to a different slot. Never
+		// subscribe a socket to a device the middleware did not select.
+		selected := c.Query("device_id")
+		if resolved, ok := c.Locals("device_id").(string); ok && selected != "" && selected != resolved {
+			return c.SendStatus(fiber.StatusBadRequest)
+		}
+		return upgrade(c, func(conn *websocket.Conn) {
+			var events []string
+			for _, event := range strings.Split(conn.Query("events"), ",") {
+				if event = strings.ToLower(strings.TrimSpace(event)); event != "" {
+					events = append(events, event)
 				}
-				return
 			}
+			sub := newSubscriber(conn, events)
+			sub.deviceID = conn.Query("device_id")
+			defer func() {
+				sub.failSlow()
+				// The adapter recycles conn once this handler returns, so the
+				// writer must stop first. failSlow closed the socket, which
+				// ends a pending write.
+				<-sub.done
+				Unregister <- sub
+			}()
 
-			if messageType == websocket.TextMessage {
-				var messageData BroadcastMessage
-				if err := json.Unmarshal(message, &messageData); err != nil {
-					logrus.Println("unmarshal error:", err)
+			Register <- sub
+
+			for {
+				messageType, message, err := conn.ReadMessage()
+				if err != nil {
+					if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+						logrus.Println("read error:", err)
+					}
 					return
 				}
 
-				if messageData.Code == "FETCH_DEVICES" {
-					devices, _ := service.FetchDevices(context.Background())
-					Broadcast <- BroadcastMessage{
-						Code:    "LIST_DEVICES",
-						Message: "Device found",
-						Result:  devices,
+				if messageType == websocket.TextMessage {
+					var messageData BroadcastMessage
+					if err := json.Unmarshal(message, &messageData); err != nil {
+						logrus.Println("unmarshal error:", err)
+						return
 					}
+
+					if messageData.Code == "FETCH_DEVICES" && !sub.replyDevices(service) {
+						return
+					}
+				} else {
+					logrus.Println("unsupported message type:", messageType)
 				}
-			} else {
-				logrus.Println("unsupported message type:", messageType)
 			}
-		}
-	}))
+		})
+	})
+}
+
+// Share the browser origin policy across control and audio sockets.
+func upgrade(c fiber.Ctx, handler func(*websocket.Conn)) error {
+	// Reject before the upgrade so an untrusted browser never joins the hub.
+	// The upgrader repeats the same allowlist, and non-browser clients that
+	// omit Origin stay allowed.
+	if !config.BrowserSourceAllowed(c.Host(), c.Get(fiber.HeaderOrigin), c.Get(fiber.HeaderReferer), c.Get("Sec-Fetch-Site")) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code":    "CROSS_SITE_REQUEST_BLOCKED",
+			"message": "browser request origin is not allowed",
+		})
+	}
+	origins := config.TrustedBrowserOrigins(c.Host())
+	if len(origins) == 0 {
+		// An empty list makes the adapter allow every origin.
+		origins = []string{"http://127.0.0.1"}
+	}
+	return websocket.New(handler, websocket.Config{
+		Origins:          origins,
+		AllowEmptyOrigin: true,
+	})(c)
 }

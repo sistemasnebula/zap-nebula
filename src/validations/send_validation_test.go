@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
@@ -52,6 +53,28 @@ func TestValidateSendMessage(t *testing.T) {
 			}},
 			err: pkgError.ValidationError("message: cannot be blank."),
 		},
+		{
+			name: "should success with allow_reshare on status",
+			args: args{request: domainSend.MessageRequest{
+				BaseRequest: domainSend.BaseRequest{
+					Phone: "status@broadcast",
+				},
+				Message:      "Hello this is testing",
+				AllowReshare: true,
+			}},
+			err: nil,
+		},
+		{
+			name: "should error with allow_reshare outside status",
+			args: args{request: domainSend.MessageRequest{
+				BaseRequest: domainSend.BaseRequest{
+					Phone: "1728937129312@s.whatsapp.net",
+				},
+				Message:      "Hello this is testing",
+				AllowReshare: true,
+			}},
+			err: pkgError.ValidationError("allow_reshare is only supported when phone is status@broadcast"),
+		},
 	}
 
 	for _, tt := range tests {
@@ -89,6 +112,17 @@ func TestValidateSendImage(t *testing.T) {
 				Image:          image,
 			}},
 			err: nil,
+		},
+		{
+			name: "should error with allow_reshare outside status",
+			args: args{request: domainSend.ImageRequest{
+				BaseRequest: domainSend.BaseRequest{
+					Phone: "1728937129312@s.whatsapp.net",
+				},
+				Image:        image,
+				AllowReshare: true,
+			}},
+			err: pkgError.ValidationError("allow_reshare is only supported when phone is status@broadcast"),
 		},
 		{
 			name: "should error with empty phone",
@@ -130,6 +164,30 @@ func TestValidateSendImage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := ValidateSendImage(context.Background(), tt.args.request)
 			assert.Equal(t, tt.err, err)
+		})
+	}
+}
+
+func TestValidateSendMediaMentions(t *testing.T) {
+	phone := domainSend.BaseRequest{Phone: "6289685028129@s.whatsapp.net"}
+	imageURL, fileURL, videoURL := "https://example.com/a.png", "https://example.com/a.pdf", "https://example.com/a.mp4"
+	invalidErr := pkgError.ValidationError("mention 08123456789: phone number must be in international format")
+
+	tests := []struct {
+		name     string
+		mentions []string
+		err      any
+	}{
+		{name: "no mentions", mentions: nil, err: nil},
+		{name: "valid mentions and @everyone", mentions: []string{"628123456789", "@everyone"}, err: nil},
+		{name: "local-format mention", mentions: []string{"628123456789", "08123456789"}, err: invalidErr},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.err, ValidateSendImage(context.Background(), domainSend.ImageRequest{BaseRequest: phone, ImageURL: &imageURL, Mentions: tt.mentions}))
+			assert.Equal(t, tt.err, ValidateSendFile(context.Background(), domainSend.FileRequest{BaseRequest: phone, FileURL: &fileURL, Mentions: tt.mentions}))
+			assert.Equal(t, tt.err, ValidateSendVideo(context.Background(), domainSend.VideoRequest{BaseRequest: phone, VideoURL: &videoURL, Mentions: tt.mentions}))
 		})
 	}
 }
@@ -222,6 +280,17 @@ func TestValidateSendVideo(t *testing.T) {
 			err: nil,
 		},
 		{
+			name: "should error with allow_reshare outside status",
+			args: args{request: domainSend.VideoRequest{
+				BaseRequest: domainSend.BaseRequest{
+					Phone: "1728937129312@s.whatsapp.net",
+				},
+				Video:        file,
+				AllowReshare: true,
+			}},
+			err: pkgError.ValidationError("allow_reshare is only supported when phone is status@broadcast"),
+		},
+		{
 			name: "should error with empty phone",
 			args: args{request: domainSend.VideoRequest{
 				BaseRequest: domainSend.BaseRequest{
@@ -301,6 +370,24 @@ func TestValidateSendVideo(t *testing.T) {
 			err := ValidateSendVideo(context.Background(), tt.args.request)
 			assert.Equal(t, tt.err, err)
 		})
+	}
+}
+
+func TestMediaAndPreviewURLUserInfo(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{"http://example.com/image.png?name=user@example.com", true},
+		{"https://demo@example.com/image.png", true},
+		{"http://demo@example.com/image.png", false},
+	} {
+		link := domainSend.LinkRequest{
+			BaseRequest: domainSend.BaseRequest{Phone: "1728937129312@s.whatsapp.net"},
+			Link:        "https://example.com", Caption: "News", PreviewThumbnailURL: tc.raw,
+		}
+		assert.Equal(t, tc.valid, ValidateSendLink(t.Context(), link) == nil)
+		assert.Equal(t, tc.valid, validateMediaSource("image", nil, &tc.raw) == nil)
 	}
 }
 
@@ -465,6 +552,67 @@ func TestValidateUpdateMessage(t *testing.T) {
 				Phone:     "1728937129312@s.whatsapp.net",
 			}},
 			err: pkgError.ValidationError("message: cannot be blank."),
+		},
+		{
+			name: "should success with valid link",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update message",
+				Phone:     "1728937129312@s.whatsapp.net",
+				Link:      "https://example.com",
+			}},
+			err: nil,
+		},
+		{
+			name: "should error with invalid link",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update message",
+				Phone:     "1728937129312@s.whatsapp.net",
+				Link:      "not a url",
+			}},
+			err: pkgError.ValidationError("link: must be a valid URL."),
+		},
+		{
+			name: "should success with image media type",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update caption",
+				Phone:     "1728937129312@s.whatsapp.net",
+				MediaType: "image",
+			}},
+			err: nil,
+		},
+		{
+			name: "should success with document media type",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update caption",
+				Phone:     "1728937129312@s.whatsapp.net",
+				MediaType: "document",
+			}},
+			err: nil,
+		},
+		{
+			name: "should error with unsupported media type",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update caption",
+				Phone:     "1728937129312@s.whatsapp.net",
+				MediaType: "sticker",
+			}},
+			err: pkgError.ValidationError("media_type: must be a valid value."),
+		},
+		{
+			name: "should error with media type and link together",
+			args: args{request: domainMessage.UpdateMessageRequest{
+				MessageID: "1382901271239781",
+				Message:   "some update caption",
+				Phone:     "1728937129312@s.whatsapp.net",
+				Link:      "https://example.com",
+				MediaType: "image",
+			}},
+			err: pkgError.ValidationError("link: cannot be combined with media_type."),
 		},
 	}
 
@@ -694,7 +842,7 @@ func TestValidateSendAudio(t *testing.T) {
 					Header:   map[string][]string{"Content-Type": {"text/plain"}},
 				},
 			}},
-			err: pkgError.ValidationError("your audio type is not allowed. please use (audio/aac,audio/amr,audio/flac,audio/m4a,audio/m4r,audio/mp3,audio/mpeg,audio/ogg,audio/vnd.wav,audio/vnd.wave,audio/wav,audio/wave,audio/wma,audio/x-ms-wma,audio/x-pn-wav,audio/x-wav,)"),
+			err: pkgError.ValidationError("your audio type is not allowed. please use (audio/aac,audio/amr,audio/flac,audio/m4a,audio/m4r,audio/mp3,audio/mp4,audio/mpeg,audio/ogg,audio/vnd.wav,audio/vnd.wave,audio/wav,audio/wave,audio/wma,audio/x-ms-wma,audio/x-pn-wav,audio/x-wav,)"),
 		},
 	}
 
@@ -1187,5 +1335,47 @@ func TestValidateForwardMessage(t *testing.T) {
 			err := ValidateForwardMessage(context.Background(), tt.args.request)
 			assert.Equal(t, tt.err, err)
 		})
+	}
+}
+
+func TestValidateMediaSources(t *testing.T) {
+	ctx := t.Context()
+	base := domainSend.BaseRequest{Phone: "628123456789"}
+	url := "https://cdn.example.com/?id=1"
+	for _, tt := range []struct {
+		name, mime string
+		max        int64
+		validate   func(*multipart.FileHeader, *string) error
+	}{
+		{"image", "image/png", config.WhatsappSettingMaxImageSize, func(file *multipart.FileHeader, url *string) error {
+			return ValidateSendImage(ctx, domainSend.ImageRequest{BaseRequest: base, Image: file, ImageURL: url})
+		}},
+		{"sticker", "image/webp", config.WhatsappSettingMaxImageSize, func(file *multipart.FileHeader, url *string) error {
+			return ValidateSendSticker(ctx, domainSend.StickerRequest{BaseRequest: base, Sticker: file, StickerURL: url})
+		}},
+		{"audio", "audio/mpeg", config.WhatsappSettingMaxFileSize, func(file *multipart.FileHeader, url *string) error {
+			return ValidateSendAudio(ctx, domainSend.AudioRequest{BaseRequest: base, Audio: file, AudioURL: url})
+		}},
+		{"video", "video/mp4", config.WhatsappSettingMaxVideoSize, func(file *multipart.FileHeader, url *string) error {
+			return ValidateSendVideo(ctx, domainSend.VideoRequest{BaseRequest: base, Video: file, VideoURL: url})
+		}},
+		{"file", "application/pdf", config.WhatsappSettingMaxFileSize, func(file *multipart.FileHeader, url *string) error {
+			return ValidateSendFile(ctx, domainSend.FileRequest{BaseRequest: base, File: file, FileURL: url})
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := &multipart.FileHeader{Size: tt.max, Header: map[string][]string{"Content-Type": {tt.mime}}}
+			assert.NoError(t, tt.validate(file, nil))
+			assert.NoError(t, tt.validate(nil, &url))
+			assert.ErrorContains(t, tt.validate(file, &url), "cannot provide both")
+			file.Size++
+			assert.ErrorContains(t, tt.validate(file, nil), "size")
+			for _, invalid := range []string{"example.com/file", "ftp://example.com/file", "http:///file"} {
+				assert.Error(t, tt.validate(nil, &invalid), invalid)
+			}
+		})
+	}
+	for _, invalid := range []string{"example.com", "ftp://example.com"} {
+		assert.Error(t, ValidateSendLink(ctx, domainSend.LinkRequest{BaseRequest: base, Caption: "test", Link: invalid}))
 	}
 }

@@ -1,34 +1,26 @@
-# VALIDATIONS
+# Request validation
 
-Generated: 2026-06-06
+Use `validation.ValidateStructWithContext` and wrap ozzo errors with
+`pkgError.ValidationError(err.Error())`. Cross-field and format checks follow
+struct validation before the usecase touches WhatsApp, storage, or media helpers.
 
-## OVERVIEW
+- `send_validation.go` owns phone, mention, file/URL, MIME, size, duration, and poll
+  rules. Require international phone format; local `08...` fails. `@everyone`
+  bypasses phone validation.
+- Media sends require exactly one upload or HTTP(S) URL. Use
+  `config.MediaUploadLimit` for multipart, MCP inline and downloaded sources.
+  Audio shares the file limit and stickers share the image limit.
+  Keep `reply_message_id` optional.
+- Blast previews and creation share `ParseBlastCSV`. Validate all rows, retain
+  at most three valid previews and twenty error details, and expand each
+  parameter once. Require 4–15 digits after removing a leading plus. Check
+  duplicate digits here and the resolved WhatsApp destination at dispatch.
+  Keep CSV and rendered-size bounds aligned with OpenAPI.
+- `chat_validation.go` also applies pagination defaults. Preserve that mutation
+  when changing validators or their callers.
+- `group_validation.go` uses whatsmeow participant action constants.
+- In `message_validation.go` and other validators, `validation.Required` rejects
+  plain `false`. Use a pointer or explicit check when `false` is valid.
 
-Validation functions enforce request shape before usecases touch whatsmeow, storage, or media helpers.
-
-## WHERE TO LOOK
-
-| Task | Location | Notes |
-|------|----------|-------|
-| Send validation | `send_validation.go` | Phone format, file-vs-URL, MIME, max sizes, duration, mentions, poll options. |
-| Reply message fields | `send_validation.go`, `send_validation_test.go` | `reply_message_id` is optional; tests cover pass-through for text/media requests. |
-| Chat validation | `chat_validation.go` | Mutates request defaults for limit/offset before validating. |
-| Group validation | `group_validation.go` | Uses whatsmeow participant action constants. |
-| Message validation | `message_validation.go` | Watch boolean `Required` behavior. |
-| Tests | `*_test.go` | Table-driven, expected error equality or substring checks. |
-
-## CONVENTIONS
-
-- Use `validation.ValidateStructWithContext(ctx, &request, validation.Field(...))`.
-- Wrap ozzo errors as `pkgError.ValidationError(err.Error())`.
-- Add custom checks after ozzo validation for cross-field rules and domain-specific formats.
-- Phone numbers must be international format; Indonesian local `08...` should fail.
-- `@everyone` is a special mention and bypasses phone validation.
-- Multipart tests usually construct `multipart.FileHeader` with a `Content-Type` header directly.
-- Max-size checks must read from `config.WhatsappSettingMax*`, not duplicated literals.
-
-## ANTI-PATTERNS
-
-- Do not use `validation.Required` on a plain `bool` when `false` is valid; use a pointer or explicit validation pattern.
-- Do not accept both file and URL for request types that require exactly one input.
-- Do not make optional metadata like `reply_message_id` required unless the API contract changes.
+Tests are colocated and table-driven. Multipart fixtures can use `multipart.FileHeader`
+with a `Content-Type` header. Cover the changed rule's accepted and rejected inputs.
