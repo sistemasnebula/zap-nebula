@@ -4,6 +4,8 @@ main
 main.exe
 *.exe
 src/gowa
+src/whatsapp
+src/whatsapp.exe
 .claude
 
 # Build artifacts
